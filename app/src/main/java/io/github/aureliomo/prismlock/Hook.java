@@ -49,6 +49,8 @@ public final class Hook extends XposedModule {
     private Handler main;
     private Method setIcon;
     private Method playIcon;
+    private final ThreadLocal<Boolean> replaying = new ThreadLocal<>();
+    private final Map<String, Integer> traceCounts = new ConcurrentHashMap<>();
     private Method seekIcon;
     private ContentObserver observer;
 
@@ -122,6 +124,8 @@ public final class Hook extends XposedModule {
                 String path = (String) chain.getArg(0);
                 if (path == null) return chain.proceed();
                 String name = basename(path);
+                log(Log.INFO, "PrismLock", "DIAG setAnimation(String) name=" + name
+                        + " icon=" + AssetPolicy.isIcon(name) + " imported=" + (config.enabled && config.imported(name.contains("light")) != null));
                 Object image = drawable.get(target);
                 if (!AssetPolicy.isIcon(name)) {
                     iconViews.remove(target);
@@ -172,6 +176,42 @@ public final class Hook extends XposedModule {
                 if (Boolean.TRUE.equals(chain.getArg(0)) && animatedIcons.containsKey(target)) replayIcon(target);
                 return result;
             });
+        });
+        // Temporary diagnostics: shows which Lottie methods Samsung calls on the icon view.
+        optional("icon diagnostics", () -> {
+            Class<?> view = Class.forName("com.airbnb.lottie.LottieAnimationView", false, loader);
+            java.util.List<String> wanted = java.util.Arrays.asList("playAnimation", "cancelAnimation",
+                    "pauseAnimation", "resumeAnimation", "setProgress", "setFrame", "setRepeatCount",
+                    "setMinAndMaxFrame", "setMinFrame", "setMaxFrame", "setComposition", "setAnimation",
+                    "setAnimationFromJson", "setSpeed", "setRepeatMode", "setVisibility");
+            for (Method method : view.getDeclaredMethods()) {
+                String label = method.getName();
+                if (!wanted.contains(label)) continue;
+                boolean hasArg = method.getParameterCount() > 0;
+                hook(method).intercept(chain -> {
+                    if (replaying.get() == null) {
+                        int n = traceCounts.merge(label, 1, Integer::sum);
+                        if (n <= 12) {
+                            StringBuilder where = new StringBuilder();
+                            int kept = 0;
+                            for (StackTraceElement e : new Throwable().getStackTrace()) {
+                                String c = e.getClassName();
+                                if (c.startsWith("io.github.libxposed") || c.startsWith("LSPHooker") || c.contains("PrismLock")
+                                        || c.startsWith("io.github.aureliomo") || c.startsWith("com.airbnb")) continue;
+                                where.append(c).append('.').append(e.getMethodName()).append(" <- ");
+                                if (++kept >= 4) break;
+                            }
+                            String arg = "";
+                            if (hasArg) {
+                                try { arg = String.valueOf(chain.getArg(0)); } catch (Throwable ignored) { }
+                                if (arg.length() > 40) arg = arg.substring(0, 40);
+                            }
+                            log(Log.INFO, "PrismLock", "DIAG " + label + "(" + arg + ") from " + where);
+                        }
+                    }
+                    return chain.proceed();
+                });
+            }
         });
         // A missing optional tint API must not disable the independent icon loader.
         optional("custom icon tint", () -> {
@@ -289,10 +329,13 @@ public final class Hook extends XposedModule {
     private void replayIcon(Object view) {
         Method play = playIcon, seek = seekIcon;
         if (play == null || seek == null) return;
+        replaying.set(true);
         try {
             getInvoker(seek).invoke(view, 0f);
             getInvoker(play).invoke(view);
+            log(Log.INFO, "PrismLock", "DIAG replay executed");
         } catch (Throwable failure) { warnOnce("icon replay", failure); }
+        finally { replaying.remove(); }
     }
 
     private void reloadIcons() {
