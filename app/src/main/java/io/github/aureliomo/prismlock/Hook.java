@@ -38,6 +38,8 @@ public final class Hook extends XposedModule {
     private final Set<String> logged = ConcurrentHashMap.newKeySet();
     private final Map<Object, Boolean> customDrawables = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Object, String> iconViews = Collections.synchronizedMap(new WeakHashMap<>());
+    /** Icon views showing user-imported Lottie art, replayed whenever they become visible. */
+    private final Map<Object, Boolean> animatedIcons = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Object, Long> windowVersions = Collections.synchronizedMap(new WeakHashMap<>());
     private final ExecutorService configWorker = AppWorkers.serial("prismlock-config");
     private final CountDownLatch firstConfig = new CountDownLatch(1);
@@ -46,6 +48,8 @@ public final class Hook extends XposedModule {
     private volatile long lastRead = -2_000;
     private Handler main;
     private Method setIcon;
+    private Method playIcon;
+    private Method seekIcon;
     private ContentObserver observer;
 
     @Override public void onPackageReady(PackageReadyParam parameter) {
@@ -121,6 +125,7 @@ public final class Hook extends XposedModule {
                 Object image = drawable.get(target);
                 if (!AssetPolicy.isIcon(name)) {
                     iconViews.remove(target);
+                    animatedIcons.remove(target);
                     customDrawables.remove(image);
                     IconOverflow.restore(target);
                     return chain.proceed();
@@ -130,6 +135,7 @@ public final class Hook extends XposedModule {
                 RuntimeConfig snapshot = config;
                 byte[] output = snapshot.enabled ? iconPayload(snapshot, name) : null;
                 if (output == null) {
+                    animatedIcons.remove(target);
                     customDrawables.remove(image);
                     IconOverflow.restore(target);
                     return chain.proceed();
@@ -138,6 +144,14 @@ public final class Hook extends XposedModule {
                 try {
                     streamInvoker.invoke(target, new ByteArrayInputStream(output), IconCache.key(path, snapshot.versionCode));
                     IconOverflow.allow(target);
+                    // One UI 7+ no longer plays the icon's own timeline, so an imported
+                    // Lottie would freeze on one frame. Only user imports are replayed.
+                    if (snapshot.imported(name.contains("light")) != null) {
+                        animatedIcons.put(target, true);
+                        postReplay(target);
+                    } else {
+                        animatedIcons.remove(target);
+                    }
                     return null;
                 } catch (Throwable failure) {
                     if (previous == null) customDrawables.remove(image);
@@ -145,6 +159,18 @@ public final class Hook extends XposedModule {
                     warnOnce("direct icon load", failure);
                     return chain.proceed();
                 }
+            });
+        });
+        // Optional: without these Lottie/View APIs imported icons simply stay static.
+        optional("icon replay", () -> {
+            Class<?> view = Class.forName("com.airbnb.lottie.LottieAnimationView", false, loader);
+            playIcon = view.getMethod("playAnimation");
+            seekIcon = view.getMethod("setProgress", float.class);
+            hook(View.class.getDeclaredMethod("onVisibilityAggregated", boolean.class)).intercept(chain -> {
+                Object result = chain.proceed();
+                Object target = chain.getThisObject();
+                if (Boolean.TRUE.equals(chain.getArg(0)) && animatedIcons.containsKey(target)) replayIcon(target);
+                return result;
             });
         });
         // A missing optional tint API must not disable the independent icon loader.
@@ -253,6 +279,20 @@ public final class Hook extends XposedModule {
         if (config.versionCode >= 0) return;
         try { firstConfig.await(300, java.util.concurrent.TimeUnit.MILLISECONDS); }
         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+    }
+
+    /** Restarts an imported icon animation from frame 0 once the view is attached. */
+    private void postReplay(Object view) {
+        if (view instanceof View) ((View) view).post(() -> replayIcon(view));
+    }
+
+    private void replayIcon(Object view) {
+        Method play = playIcon, seek = seekIcon;
+        if (play == null || seek == null) return;
+        try {
+            getInvoker(seek).invoke(view, 0f);
+            getInvoker(play).invoke(view);
+        } catch (Throwable failure) { warnOnce("icon replay", failure); }
     }
 
     private void reloadIcons() {
